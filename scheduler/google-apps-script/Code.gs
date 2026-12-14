@@ -1,5 +1,5 @@
 /* Phase 7. No bot imports, no Telegram endpoint, no repository writes. */
-const NEWS_SCHEDULER_VERSION = 'phase7.1-3';
+const NEWS_SCHEDULER_VERSION = 'phase7.1-4';
 const NEWS_REPO = '/repos/Pince2Homard/news-telegram';
 const NEWS_SAVE_STEP = "Sauvegarder l'état de la file d'attente";
 
@@ -178,7 +178,15 @@ function newsSchedulerTick(io) {
     // Repository-wide queries deliberately also block behind CI on main.
     let busy = null;
     for (const status of ['in_progress', 'queued', 'pending', 'waiting', 'requested']) {
-      const r = api('GET', NEWS_REPO + '/actions/runs?branch=main&status=' + status + '&per_page=1');
+      const path = NEWS_REPO + '/actions/runs?branch=main&status=' + status + '&per_page=1';
+      let r = api('GET', path);
+      if (r && Array.isArray(r.workflow_runs) && Number.isInteger(r.total_count) &&
+          r.total_count > 0 && !r.workflow_runs[0]) {
+        // GitHub can transiently return a count without a corresponding item.
+        // Re-read this GET once; the global request/time budgets still apply.
+        io.log({event: 'runs_recheck', status: status, totalCount: r.total_count, listLength: 0});
+        r = api('GET', path);
+      }
       if (!r || !Array.isArray(r.workflow_runs) || !Number.isInteger(r.total_count) ||
           r.total_count < 0 || (r.total_count > 0 && !r.workflow_runs[0])) {
         // Only schema diagnostics: never emit the response, headers or credentials.

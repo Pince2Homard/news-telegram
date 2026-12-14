@@ -61,7 +61,7 @@ function fixture(mode = 'OBSERVE') {
   f.active = () => {
     f.props.MODE = 'ACTIVE'; f.props.PRODUCTION_APPROVED = 'YES_AFTER_REVIEW';
     f.props.ALERTS_ENABLED = 'true';
-    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-3'});
+    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-4'});
   };
   return f;
 }
@@ -105,7 +105,7 @@ test('probe must complete correlated run to record validation', () => {
     {name:'Valider le planificateur sans publication',conclusion:'success'}]}]};
   tick(f.io);assert.equal(f.journal().probeVerifiedAt,undefined);
   f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678'};
-  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-3');
+  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-4');
 });
 test('a late visible in-progress dispatch is held, not retried', () => {
   const f=fixture('PROBE');tick(f.io);f.advance(25);
@@ -218,7 +218,7 @@ test('continuous ACTIVE remains autonomous beyond 48 hours after initial approva
   const f=fixture();f.active();tick(f.io);
   const journal=f.journal();delete journal.dispatch;
   f.props.JOURNAL=JSON.stringify(journal);f.advance(49*60);
-  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-3');
+  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-4');
 });
 test('Apps Script simulation entry point has no real service or network capability', () => {
   const context={console:{log:()=>{}}};vm.createContext(context);
@@ -342,4 +342,17 @@ test('trigger inventory is read-only and excludes unrelated handlers and arbitra
   const result=context.validationTriggerInventory();assert.equal(result.length,2);
   assert.equal(result[0].triggerUid,'1234567890123456789');assert.equal(result[1].triggerUid,'unrecognized');
   assert.ok(!logs.join('').includes('NEVER_LOG_THIS_TOKEN'));
+});
+
+test('one bounded GET recheck recovers an inconsistent GitHub count without retrying a dispatch', () => {
+  const f=fixture('PROBE');let reads=0;
+  f.override=url=>url.includes('&status=in_progress&')&&++reads===1?
+    {status:200,body:JSON.stringify({total_count:1,workflow_runs:[]})}:null;
+  assert.equal(tick(f.io),'dispatched');assert.equal(reads,2);
+  assert.equal(f.requests.filter(r=>r.opts.method==='post').length,1);
+  assert.equal(f.requests.length,10);assert.equal(f.logs.filter(x=>x.event==='runs_recheck').length,1);
+  const persistent=fixture('PROBE');persistent.override=url=>url.includes('&status=in_progress&')?
+    {status:200,body:JSON.stringify({total_count:1,workflow_runs:[]})}:null;
+  assert.equal(tick(persistent.io),'fault');assert.equal(persistent.requests.length,3);
+  assert.ok(!persistent.requests.some(r=>r.opts.method==='post'));
 });
