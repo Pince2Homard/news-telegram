@@ -1,13 +1,15 @@
 # Phase 7 — Google Apps Script, proposition avant activation
 
-État : livrables locaux, non déployés et non activés. Aucun jeton créé, aucun
-déclenchement GitHub envoyé, aucun e-mail envoyé. `main`, `state.json` et les
-workflows effectifs sont inchangés. Base examinée : `b71004573e77a225eef4d0db4f3086c71f8414a2`.
+Proposition initiale de phase 7, base examinée : `b71004573e77a225eef4d0db4f3086c71f8414a2`.
+Pour l'état réel de l'installation en validation, consulter
+[PHASE-7.1-VALIDATION.md](PHASE-7.1-VALIDATION.md). La bascule de production
+reste soumise à une décision séparée.
 
 ## Livrables et vérification locale
 
 - `Code.gs` : moteur et adaptateur Apps Script, sans dépendance Node en production.
 - `Simulation.gs` : scénario synthétique exécutable aussi dans Apps Script ; zéro réseau.
+- `ValidationSetup.gs` : installation PROBE sans rouvrir les propriétés contenant le jeton.
 - `appsscript.json` : manifeste et trois autorisations Google explicites.
 - `scheduler.test.cjs` : tests Node entièrement hors réseau, API et e-mails simulés.
 - `scheduler-validation.yml` : workflow candidat inerte ici, à installer après revue.
@@ -45,7 +47,7 @@ d'autres éditeurs : un éditeur pourrait lire les propriétés et le jeton.
    opérations Actions ; le code proposé n'en utilise aucune. Ne jamais coller le
    jeton dans le code, Git, ce chat, une capture ou un journal.
 2. Créer un projet autonome dans [Apps Script](https://script.google.com/).
-   Copier `Code.gs` et, facultativement, `Simulation.gs`. Dans les paramètres,
+   Copier `Code.gs`, `ValidationSetup.gs` et, facultativement, `Simulation.gs`. Dans les paramètres,
    afficher le manifeste puis remplacer `appsscript.json` par le fichier fourni.
    Aucun déploiement Web App, serveur HTTP ou abonnement Workspace n'est nécessaire.
 3. Dans **Project Settings → Script properties**, renseigner :
@@ -71,8 +73,13 @@ d'autres éditeurs : un éditeur pourrait lire les propriétés et le jeton.
 6. Après revue, installer le workflow de validation en copiant le candidat vers
    `.github/workflows/scheduler-validation.yml`. Il ne contient ni checkout,
    ni secret, ni appel au bot, ni sauvegarde, et partage `poster-production`.
-   Conserver le cron natif. Régler ensuite `MODE=PROBE`. Ne pas rappeler
-   `installObservation` à cette étape, car cela remettrait MODE à OBSERVE.
+   Conserver le cron natif. Exécuter `stopScheduler` avant toute édition des
+   propriétés afin de préserver le journal. Régler `MODE=PROBE` et
+   `VALIDATION_ONLY=true`, enregistrer, puis quitter les paramètres.
+   Exécuter `installProbeValidation` : cette fonction exige le mode PROBE,
+   le verrou de validation et la présence du jeton, conserve le journal et
+   les autres déclencheurs, et rétablit un seul déclencheur de cinq minutes.
+   Ne pas rappeler `installObservation`, qui remettrait MODE à OBSERVE.
 7. Observer au moins **trois cycles PROBE terminés et rapprochés**. Les seuls
    POST ciblent le workflow isolé. Vérifier le `run-name`, le run terminé, le job
    de validation et `probeVerifiedAt`/`probeVersion` dans JOURNAL. Le cron natif

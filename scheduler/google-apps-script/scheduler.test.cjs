@@ -261,3 +261,39 @@ test('interval measurements and GitHub quota counters are bounded and non-sensit
   assert.equal(f.journal().maxGapMs,6*MIN);assert.equal(f.journal().githubRemaining,4998);
   assert.ok(!f.props.JOURNAL.includes('NEVER_LOG_THIS_TOKEN'));
 });
+
+function probeInstallerFixture() {
+  const f={props:{MODE:'PROBE',VALIDATION_ONLY:'true',GH_TOKEN:'NEVER_LOG_THIS_TOKEN',JOURNAL:'{"dispatch":{"id":"unresolved"}}'},
+    triggers:[],released:0,locked:true,createError:false};
+  const context={LockService:{getScriptLock:()=>({tryLock:()=>f.locked,releaseLock:()=>f.released++})},
+    PropertiesService:{getScriptProperties:()=>({getProperty:k=>f.props[k],setProperty:(k,v)=>{f.props[k]=v;},
+      setProperties:v=>Object.assign(f.props,v)})},
+    ScriptApp:{getProjectTriggers:()=>f.triggers,deleteTrigger:t=>{f.triggers=f.triggers.filter(x=>x!==t);},
+      newTrigger:name=>({timeBased:()=>({everyMinutes:n=>{assert.equal(n,5);return {create:()=>{
+        if(f.createError)throw Error('trigger_limit');f.triggers.push({getHandlerFunction:()=>name});}};}})})}};
+  vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'ValidationSetup.gs'),'utf8'),context);
+  f.install=()=>context.installProbeValidation();return f;
+}
+
+test('probe installer creates one five-minute trigger and preserves token, journal and unrelated triggers', () => {
+  const f=probeInstallerFixture();const other={getHandlerFunction:()=> 'unrelated'};f.triggers.push(other);
+  const journal=f.props.JOURNAL;f.install();f.install();
+  assert.equal(f.triggers.filter(t=>t.getHandlerFunction()==='schedulerTick').length,1);
+  assert.ok(f.triggers.includes(other));assert.equal(f.props.JOURNAL,journal);
+  assert.equal(f.props.GH_TOKEN,'NEVER_LOG_THIS_TOKEN');assert.equal(f.props.ENABLED,'true');
+  assert.equal(f.props.VALIDATION_ONLY,'true');assert.equal(f.props.MODE,'PROBE');assert.equal(f.props.ALERTS_ENABLED,'false');
+  f.triggers.push({getHandlerFunction:()=> 'schedulerTick'});f.install();assert.equal(f.triggers.length,2);
+});
+
+test('probe installer rejects unsafe configuration or lock contention without arming', () => {
+  for(const [key,value] of [['MODE','ACTIVE'],['VALIDATION_ONLY','false'],['GH_TOKEN','']]) {
+    const f=probeInstallerFixture();f.props[key]=value;assert.throws(f.install);
+    assert.equal(f.triggers.length,0);assert.notEqual(f.props.ENABLED,'true');assert.equal(f.released,1);
+  }
+  const f=probeInstallerFixture();f.locked=false;assert.throws(f.install,/scheduler_busy/);assert.equal(f.released,0);
+});
+
+test('probe installer remains disabled on a trigger creation failure', () => {
+  const f=probeInstallerFixture();f.createError=true;assert.throws(f.install,/trigger_limit/);
+  assert.equal(f.props.ENABLED,'false');assert.equal(f.triggers.length,0);assert.equal(f.released,1);
+});
