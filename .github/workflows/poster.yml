@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   poster:
-    if: github.ref == 'refs/heads/main'
+    if: false # Maintenance exceptionnelle : publication suspendue
     runs-on: ubuntu-latest
     timeout-minutes: 14
     steps:
