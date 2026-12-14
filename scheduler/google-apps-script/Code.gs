@@ -1,5 +1,5 @@
 /* Phase 7. No bot imports, no Telegram endpoint, no repository writes. */
-const NEWS_SCHEDULER_VERSION = 'phase7.1-1';
+const NEWS_SCHEDULER_VERSION = 'phase7.1-2';
 const NEWS_REPO = '/repos/Pince2Homard/news-telegram';
 const NEWS_SAVE_STEP = "Sauvegarder l'état de la file d'attente";
 
@@ -60,7 +60,8 @@ function validationStatus() {
     tokenConfigured: !!p.getProperty('GH_TOKEN'),
     triggerCount: ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'schedulerTick').length};
   ['ticks', 'calls', 'maxTickMs', 'totalTickMs', 'gapSamples', 'minGapMs', 'maxGapMs',
-    'gapTotalMs', 'githubRemaining', 'githubResetAt', 'probeVerifiedAt', 'lastTickAt', 'outcomes']
+    'gapTotalMs', 'githubRemaining', 'githubResetAt', 'probeVerifiedAt', 'probeVersion',
+    'lastTickAt', 'lastDispatchAt', 'lastCompletionAt', 'outcome', 'reason', 'failureSince', 'outcomes']
     .forEach(key => { if (s[key] !== undefined) result[key] = s[key]; });
   console.log(JSON.stringify(result));
   return result;
@@ -173,8 +174,15 @@ function newsSchedulerTick(io) {
     let busy = null;
     for (const status of ['in_progress', 'queued', 'pending', 'waiting', 'requested']) {
       const r = api('GET', NEWS_REPO + '/actions/runs?branch=main&status=' + status + '&per_page=1');
-      if (!Array.isArray(r.workflow_runs) || !Number.isInteger(r.total_count)) throw new Error('invalid_runs');
-      if (r.total_count < 0 || (r.total_count > 0 && !r.workflow_runs[0])) throw new Error('invalid_runs');
+      if (!r || !Array.isArray(r.workflow_runs) || !Number.isInteger(r.total_count) ||
+          r.total_count < 0 || (r.total_count > 0 && !r.workflow_runs[0])) {
+        // Only schema diagnostics: never emit the response, headers or credentials.
+        io.log({event: 'invalid_runs', status: status,
+          totalCountType: typeof (r && r.total_count),
+          totalCount: r && Number.isInteger(r.total_count) ? r.total_count : null,
+          listLength: r && Array.isArray(r.workflow_runs) ? r.workflow_runs.length : null});
+        throw new Error('invalid_runs');
+      }
       if (r.total_count) { busy = r.workflow_runs[0]; break; }
     }
     const recent = api('GET', NEWS_REPO + '/actions/workflows/' + workflow + '/runs?branch=main&per_page=100');
@@ -231,7 +239,10 @@ function newsSchedulerTick(io) {
       if (!yaml.includes('scheduler_request_id') || !yaml.includes('run-name:')) throw new Error('workflow_contract_missing');
       state.activeVersion = NEWS_SCHEDULER_VERSION;
     }
-    if (state.lastDispatchAt && started - state.lastDispatchAt < 5 * minute) return 'cooldown';
+    // Five-minute timers have jitter. A slightly early tick must not skip a whole
+    // cycle. The 15-second tolerance changes neither the timer nor Telegram pacing.
+    // The lock, unresolved-intent latch and repository-wide busy checks still apply.
+    if (state.lastDispatchAt && started - state.lastDispatchAt < 5 * minute - 15000) return 'cooldown';
     const id = io.uuid();
     if (!/^[a-zA-Z0-9-]{8,80}$/.test(id)) throw new Error('invalid_request_id');
     state.dispatch = {id: id, at: started, workflow: workflow};

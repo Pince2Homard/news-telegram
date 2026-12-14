@@ -61,7 +61,7 @@ function fixture(mode = 'OBSERVE') {
   f.active = () => {
     f.props.MODE = 'ACTIVE'; f.props.PRODUCTION_APPROVED = 'YES_AFTER_REVIEW';
     f.props.ALERTS_ENABLED = 'true';
-    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-1'});
+    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-2'});
   };
   return f;
 }
@@ -105,7 +105,7 @@ test('probe must complete correlated run to record validation', () => {
     {name:'Valider le planificateur sans publication',conclusion:'success'}]}]};
   tick(f.io);assert.equal(f.journal().probeVerifiedAt,undefined);
   f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678'};
-  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-1');
+  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-2');
 });
 test('a late visible in-progress dispatch is held, not retried', () => {
   const f=fixture('PROBE');tick(f.io);f.advance(25);
@@ -218,7 +218,7 @@ test('continuous ACTIVE remains autonomous beyond 48 hours after initial approva
   const f=fixture();f.active();tick(f.io);
   const journal=f.journal();delete journal.dispatch;
   f.props.JOURNAL=JSON.stringify(journal);f.advance(49*60);
-  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-1');
+  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-2');
 });
 test('Apps Script simulation entry point has no real service or network capability', () => {
   const context={console:{log:()=>{}}};vm.createContext(context);
@@ -296,4 +296,29 @@ test('probe installer rejects unsafe configuration or lock contention without ar
 test('probe installer remains disabled on a trigger creation failure', () => {
   const f=probeInstallerFixture();f.createError=true;assert.throws(f.install,/trigger_limit/);
   assert.equal(f.props.ENABLED,'false');assert.equal(f.triggers.length,0);assert.equal(f.released,1);
+});
+
+test('a slightly early five-minute tick dispatches after confirmed completion, without weakening unresolved-intent protection', () => {
+  for(const gap of [285000,296430,299999,300000,305048]) {
+    const f=fixture('PROBE');tick(f.io);const first=f.now;
+    f.jobs={total_count:1,jobs:[{conclusion:'success',steps:[{name:'Valider le planificateur sans publication',conclusion:'success'}]}]};
+    f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678'};
+    f.now=first+gap;assert.equal(tick(f.io),'dispatched');
+    assert.equal(f.requests.filter(r=>r.opts.method==='post').length,2);
+  }
+  const pending=fixture('PROBE');tick(pending.io);pending.advance(5);
+  assert.equal(tick(pending.io),'awaiting_dispatch');assert.equal(pending.requests.filter(r=>r.opts.method==='post').length,1);
+});
+
+test('the tolerance still suppresses early duplicate requests before four minutes forty-five seconds', () => {
+  const f=fixture('PROBE');f.props.JOURNAL=JSON.stringify({lastDispatchAt:f.now-284999});
+  assert.equal(tick(f.io),'cooldown');assert.ok(!f.requests.some(r=>r.opts.method==='post'));
+});
+
+test('malformed run diagnostics expose schema only and cannot leak a response value', () => {
+  const f=fixture('PROBE');f.override=url=>url.includes('&status=')?
+    {status:200,body:JSON.stringify({total_count:'PRIVATE_TOKEN',workflow_runs:[],private:'PRIVATE_TOKEN'})}:null;
+  assert.equal(tick(f.io),'fault');assert.ok(!JSON.stringify(f.logs).includes('PRIVATE_TOKEN'));
+  const diagnostic=f.logs.find(x=>x.event==='invalid_runs');assert.equal(diagnostic.totalCountType,'string');
+  assert.equal(diagnostic.totalCount,null);assert.equal(diagnostic.listLength,0);
 });

@@ -9,12 +9,16 @@ runner GitHub standard d'un dépôt public. Ce n'est pas une garantie de service
 24/7 ni une garantie absolue contre la saturation : le débit d'entrée doit rester
 inférieur au débit de traitement et les fournisseurs peuvent être indisponibles.
 
-Livraison préparée pour revue uniquement. La validation réelle Apps Script →
-GitHub reste à réaliser après installation du projet, création du jeton et
-acceptation des autorisations Google par le propriétaire. Aucun de ces éléments
-n'est créé par cette intervention. L'expiration de l'authentification locale `gh`
-n'empêche pas les tests hors réseau, mais impose une authentification valide pour
-une future installation GitHub. Le dépôt public a été récupéré sans credentials.
+Le suivi de la validation réelle Apps Script → GitHub est consigné dans
+[PHASE-7.1-VALIDATION.md](PHASE-7.1-VALIDATION.md). Le cron natif reste actif
+pendant cette phase et aucune bascule de production n'est autorisée automatiquement.
+
+La première observation réelle a identifié un effet de seuil : un délai minimum
+strict de 300 secondes entre POST faisait sauter les ticks Google arrivant
+quelques secondes en avance. La version `phase7.1-2` tolère 15 secondes sur ce
+seul délai (minimum 285 secondes). Le trigger reste réglé à cinq minutes ;
+le verrou, le rapprochement des demandes et les contrôles d'exécutions actives
+restent inchangés. Cette tolérance ne concerne pas la cadence Telegram.
 
 ## Architecture et sécurité
 

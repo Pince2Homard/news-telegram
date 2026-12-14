@@ -123,6 +123,12 @@ dernier traitement, profondeur de file et incident courant. `observation48hCompl
 passe à vrai après 48 heures dans un mode continu ; ce marqueur ne vaut pas
 validation de bon fonctionnement et n'arrête pas le planificateur.
 
+Le délai anti-répétition accepte une tolérance de 15 secondes autour des cinq
+minutes pour éviter qu'un tick légèrement anticipé soit reporté au cycle suivant.
+Il refuse les nouvelles demandes avant 4 min 45 s, et toute demande encore
+incertaine ou exécution active continue de bloquer les POST. Le réglage du trigger
+reste de cinq minutes et la cadence Telegram ne change pas.
+
 Contrôles humains suggérés : T+15 min, +1 h, +6 h, +24 h et +48 h. À chaque
 contrôle : aucun doublon de request ID, un seul projet/trigger propriétaire,
 aucun run empilé, traitements avec étape publish réussie et sauvegarde réussie,
