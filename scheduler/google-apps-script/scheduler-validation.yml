@@ -1,0 +1,24 @@
+name: Scheduler validation (sans Telegram)
+run-name: Scheduler ${{ inputs.scheduler_request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      scheduler_request_id:
+        description: Identifiant de rapprochement Apps Script
+        required: true
+        type: string
+concurrency:
+  group: poster-production
+  cancel-in-progress: false
+  queue: max
+permissions: {}
+jobs:
+  scheduler-probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Valider le planificateur sans publication
+        env:
+          REQUEST_ID: ${{ inputs.scheduler_request_id }}
+        run: printf 'Scheduler probe OK %s\n' "$REQUEST_ID"
