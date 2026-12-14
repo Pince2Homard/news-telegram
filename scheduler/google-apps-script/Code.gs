@@ -1,9 +1,14 @@
 /* Phase 7. No bot imports, no Telegram endpoint, no repository writes. */
-const NEWS_SCHEDULER_VERSION = 'phase7.1-2';
+const NEWS_SCHEDULER_VERSION = 'phase7.1-3';
 const NEWS_REPO = '/repos/Pince2Homard/news-telegram';
 const NEWS_SAVE_STEP = "Sauvegarder l'état de la file d'attente";
 
-function schedulerTick() {
+function schedulerTick(e) {
+  if (e && e.triggerUid) {
+    const uid = String(e.triggerUid);
+    console.log(JSON.stringify({event: 'timer_source',
+      triggerUid: /^\d{1,40}$/.test(uid) ? uid : 'unrecognized'}));
+  }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(250)) return;
   try {

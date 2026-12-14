@@ -15,3 +15,15 @@ function installProbeValidation() {
     p.setProperties({MODE: 'PROBE', VALIDATION_ONLY: 'true', ALERTS_ENABLED: 'false', ENABLED: 'true'});
   } finally { lock.releaseLock(); }
 }
+
+// Read-only inventory, no properties or credentials accessed.
+function validationTriggerInventory() {
+  const triggers = ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'schedulerTick')
+    .map(t => {
+      const uid = String(t.getUniqueId());
+      return {handler: 'schedulerTick', triggerUid: /^\d{1,40}$/.test(uid) ? uid : 'unrecognized'};
+    });
+  console.log(JSON.stringify({event: 'trigger_inventory', triggers: triggers}));
+  return triggers;
+}

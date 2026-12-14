@@ -61,7 +61,7 @@ function fixture(mode = 'OBSERVE') {
   f.active = () => {
     f.props.MODE = 'ACTIVE'; f.props.PRODUCTION_APPROVED = 'YES_AFTER_REVIEW';
     f.props.ALERTS_ENABLED = 'true';
-    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-2'});
+    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-3'});
   };
   return f;
 }
@@ -105,7 +105,7 @@ test('probe must complete correlated run to record validation', () => {
     {name:'Valider le planificateur sans publication',conclusion:'success'}]}]};
   tick(f.io);assert.equal(f.journal().probeVerifiedAt,undefined);
   f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678'};
-  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-2');
+  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-3');
 });
 test('a late visible in-progress dispatch is held, not retried', () => {
   const f=fixture('PROBE');tick(f.io);f.advance(25);
@@ -218,7 +218,7 @@ test('continuous ACTIVE remains autonomous beyond 48 hours after initial approva
   const f=fixture();f.active();tick(f.io);
   const journal=f.journal();delete journal.dispatch;
   f.props.JOURNAL=JSON.stringify(journal);f.advance(49*60);
-  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-2');
+  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-3');
 });
 test('Apps Script simulation entry point has no real service or network capability', () => {
   const context={console:{log:()=>{}}};vm.createContext(context);
@@ -321,4 +321,25 @@ test('malformed run diagnostics expose schema only and cannot leak a response va
   assert.equal(tick(f.io),'fault');assert.ok(!JSON.stringify(f.logs).includes('PRIVATE_TOKEN'));
   const diagnostic=f.logs.find(x=>x.event==='invalid_runs');assert.equal(diagnostic.totalCountType,'string');
   assert.equal(diagnostic.totalCount,null);assert.equal(diagnostic.listLength,0);
+});
+
+test('timer-source diagnostics never log arbitrary event data or access properties when locked', () => {
+  const logs=[];const context={console:{log:v=>logs.push(v)},
+    LockService:{getScriptLock:()=>({tryLock:()=>false})}};
+  vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'Code.gs'),'utf8'),context);
+  context.schedulerTick({triggerUid:'1234567890123456789',private:'NEVER_LOG_THIS_TOKEN'});
+  context.schedulerTick({triggerUid:'NEVER_LOG_THIS_TOKEN'});
+  assert.equal(JSON.parse(logs[0]).triggerUid,'1234567890123456789');
+  assert.equal(JSON.parse(logs[1]).triggerUid,'unrecognized');assert.ok(!logs.join('').includes('NEVER_LOG_THIS_TOKEN'));
+});
+
+test('trigger inventory is read-only and excludes unrelated handlers and arbitrary IDs', () => {
+  const logs=[];const context={console:{log:v=>logs.push(v)},ScriptApp:{getProjectTriggers:()=>[
+    {getHandlerFunction:()=> 'schedulerTick',getUniqueId:()=> '1234567890123456789'},
+    {getHandlerFunction:()=> 'schedulerTick',getUniqueId:()=> 'NEVER_LOG_THIS_TOKEN'},
+    {getHandlerFunction:()=> 'unrelated'}]}};
+  vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'ValidationSetup.gs'),'utf8'),context);
+  const result=context.validationTriggerInventory();assert.equal(result.length,2);
+  assert.equal(result[0].triggerUid,'1234567890123456789');assert.equal(result[1].triggerUid,'unrecognized');
+  assert.ok(!logs.join('').includes('NEVER_LOG_THIS_TOKEN'));
 });
