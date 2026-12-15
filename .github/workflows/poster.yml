@@ -1,10 +1,13 @@
 name: Poster news
+run-name: ${{ inputs.scheduler_request_id && format('Scheduler {0}', inputs.scheduler_request_id) || github.workflow }}
 
 on:
-  schedule:
-    # Essai 48 h : toutes les 15 minutes, en évitant :00.
-    - cron: "2/5 * * * *"
   workflow_dispatch:
+    inputs:
+      scheduler_request_id:
+        description: Identifiant de rapprochement Apps Script (facultatif)
+        required: false
+        type: string
 
 concurrency:
   group: poster-production
@@ -54,7 +57,7 @@ jobs:
           DRY_RUN: "0"
           ALLOW_TELEGRAM_SEND: "1"
           PERSISTENCE_MODE: ${{ steps.health.outputs.mode }}
-          TELEGRAM_INTERVAL_SECONDS: ${{ vars.TELEGRAM_INTERVAL_SECONDS || '30' }}
+          TELEGRAM_INTERVAL_SECONDS: "15"
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
       - name: Sauvegarder l'état de la file d'attente
