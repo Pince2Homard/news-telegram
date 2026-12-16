@@ -33,7 +33,7 @@ jobs:
           REQUEST_ID: ${{ inputs.scheduler_request_id }}
         run: python3 tools/scheduler_claim.py
       - name: Installer Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Installer les dépendances
