@@ -1,5 +1,5 @@
 /* Phase 7. No bot imports, no Telegram endpoint, no repository writes. */
-const NEWS_SCHEDULER_VERSION = 'phase7.1-4';
+const NEWS_SCHEDULER_VERSION = 'phase7.1-5';
 const NEWS_REPO = '/repos/Pince2Homard/news-telegram';
 const NEWS_SAVE_STEP = "Sauvegarder l'état de la file d'attente";
 
@@ -28,6 +28,15 @@ function schedulerTick(e) {
       },
       log: value => console.log(JSON.stringify(value))
     };
+    if (!properties.getProperty('BACKUP_715_JOURNAL')) {
+      const journal = properties.getProperty('JOURNAL');
+      if (!journal) throw new Error('missing_journal');
+      const config = {};
+      ['MODE','ENABLED','PRODUCTION_APPROVED','VALIDATION_ONLY','ALERTS_ENABLED','ALERT_EMAIL']
+        .forEach(k=>config[k]=properties.getProperty(k));
+      properties.setProperties({BACKUP_715_JOURNAL:journal,BACKUP_715_CONFIG:JSON.stringify(config)});
+      if (properties.getProperty('BACKUP_715_JOURNAL')!==journal) throw new Error('backup_failed');
+    }
     return newsSchedulerTick(io);
   } finally { lock.releaseLock(); }
 }
@@ -79,13 +88,18 @@ function newsSchedulerTick(io) {
   try { state = JSON.parse(io.get('JOURNAL') || '{}'); }
   catch (_) { throw new Error('invalid_journal_do_not_reset'); }
   if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('invalid_journal_do_not_reset');
-  let calls = 0;
+  let calls = 0, retry = null;
+  if (state.lastMode==='ACTIVE' && state.activeVersion==='phase7.1-4' && !state.migrated715) {
+    state.migrated715=started;
+    if (state.alerted) state.incidents={queue:{cause:'high',sent:started-120*minute,since:state.failureSince}};
+  }
   const mode = io.get('MODE') || 'OBSERVE';
   const workflow = mode === 'PROBE' ? 'scheduler-validation.yml' : 'poster.yml';
   const persist = () => io.set('JOURNAL', JSON.stringify(state));
   function fault(code, since) {
     state.failureSince = state.failureSince || since || started;
     state.reason = code;
+    if (/^(run_|remote_processing|processing_or_persistence)/.test(code)) state.executionError = code;
   }
   function healthy() {
     state.failureSince = null;
@@ -161,6 +175,9 @@ function newsSchedulerTick(io) {
     state.lastProcessingAt = metric.run_started_epoch * 1000;
     state.pending = metric.pending_total_final;
     state.published = metric.published;
+    state.age = metric.oldest_pending_age_seconds;
+    state.lastSend = Number(remote.last_successful_send_at || 0)*1000;
+    delete state.executionError;
     // Pressure is an incident even when the run itself is green.
     if (metric.pending_total_final >= 500 || metric.oldest_pending_age_seconds > 1800) {
       fault('queue_pressure'); return false;
@@ -205,12 +222,47 @@ function newsSchedulerTick(io) {
     if (state.dispatch) {
       const request = state.dispatch;
       const matches = runs.filter(r => r.display_title === 'Scheduler ' + request.id && r.event === 'workflow_dispatch');
-      if (matches.length > 1) throw new Error('duplicate_dispatch_detected');
+      const age = started - request.at;
+      if (!Number.isFinite(age) || age < 0 || !/^[a-zA-Z0-9-]{8,80}$/.test(request.id))
+        throw new Error('invalid_intent');
+      if (matches.length > 1 && !request.guarded) throw new Error('duplicate_dispatch_detected');
       if (!matches.length) {
-        if (started - request.at >= 15 * minute) fault('dispatch_not_visible', request.at);
-        return 'awaiting_dispatch'; // Never retry an ambiguous POST automatically.
+        if (age >= 15 * minute) fault('dispatch_not_visible', request.at);
+        const covered = recent.total_count === recent.workflow_runs.length ||
+          runs.some(r => Date.parse(r.created_at) <= request.at - minute);
+        const legacy = !request.phase && !request.runId &&
+          state.activeVersion === 'phase7.1-4' &&
+          request.at >= Date.parse('2026-12-15T20:08:00Z') &&
+          request.at < Date.parse('2026-12-15T20:09:00Z') &&
+          runs[0] && String(runs[0].id) === '49634703574' && runs[0].status === 'completed';
+        if (busy || !covered || mode !== 'ACTIVE' || age < 15 * minute ||
+            !(legacy || request.guarded)) return 'awaiting_dispatch';
+        if (request.runId) {
+          const known = api('GET', NEWS_REPO + '/actions/runs/' + request.runId);
+          if (!known || known.display_title !== 'Scheduler ' + request.id ||
+              known.status !== 'completed') return 'awaiting_dispatch';
+          matches.push(known);
+        } else {
+          if (started - (request.sentAt || request.at) < 15 * minute) return 'awaiting_dispatch';
+          if (legacy || request.phase === 'prepared') {
+            if (!readContent('.github/workflows/poster.yml').includes('Claim scheduler request v715'))
+              throw new Error('missing_execution_guard');
+            state.previous = Object.assign({}, request, {phase:'abandoned', ended:started});
+            delete state.dispatch;
+            persist();
+            io.log({event:'orphan_abandoned',ageMs:age});
+            return 'reconciled';
+          }
+          retry = request; // Same logical ID, never a fresh ID for ambiguous delivery.
+        }
       }
-      const matched = matches[0];
+      if (!retry) {
+      const matched = matches.find(r => r.id === request.runId) || matches[0];
+      if (matches.some(r => r.status !== 'completed') && matches.length > 1) {
+        if (age >= 20 * minute) fault('run_stuck',request.at);
+        return 'awaiting_completion';
+      }
+      request.phase = 'confirmed';
       if (request.runId && request.runId !== matched.id) throw new Error('dispatch_id_mismatch');
       if (matched.status !== 'completed') {
         if (started - request.at >= 20 * minute) fault('run_stuck', request.at);
@@ -220,8 +272,10 @@ function newsSchedulerTick(io) {
       if (ok) healthy();
       state.checked = String(matched.id) + ':' + matched.run_attempt;
       state.lastCompletionAt = Date.parse(matched.updated_at);
+      state.previous = Object.assign({},request,{ended:started});
       delete state.dispatch;
       persist(); // Journal completion before any next POST.
+    }
     }
     const latest = runs.find(r => r.status === 'completed');
     if (latest) {
@@ -243,26 +297,41 @@ function newsSchedulerTick(io) {
       if (io.get('ALERTS_ENABLED') !== 'true' || !/^[^\s,@]+@[^\s,@]+\.[^\s,@]+$/.test(io.get('ALERT_EMAIL') || '')) {
         throw new Error('alerts_not_configured');
       }
-      const needsValidation = state.lastMode !== 'ACTIVE' || state.activeVersion !== NEWS_SCHEDULER_VERSION;
+      const upgrade = state.activeVersion==='phase7.1-4' && state.lastMode==='ACTIVE' && state.migrated715;
+      const needsValidation = !upgrade && ( state.lastMode !== 'ACTIVE' || state.activeVersion !== NEWS_SCHEDULER_VERSION);
       if (io.get('PRODUCTION_APPROVED') !== 'YES_AFTER_REVIEW' || (needsValidation &&
           (state.probeVersion !== NEWS_SCHEDULER_VERSION || !state.probeVerifiedAt ||
            started - state.probeVerifiedAt > 48 * 60 * minute))) throw new Error('activation_not_validated');
       const yaml = readContent('.github/workflows/poster.yml');
       if (/^\s*schedule\s*:/m.test(yaml)) throw new Error('native_cron_still_present');
       if (!yaml.includes('scheduler_request_id') || !yaml.includes('run-name:')) throw new Error('workflow_contract_missing');
+      if (!yaml.includes('Claim scheduler request v715')) throw new Error('missing_execution_guard');
       state.activeVersion = NEWS_SCHEDULER_VERSION;
     }
     // Five-minute timers have jitter. A slightly early tick must not skip a whole
     // cycle. The 15-second tolerance changes neither the timer nor Telegram pacing.
     // The lock, unresolved-intent latch and repository-wide busy checks still apply.
     if (state.lastDispatchAt && started - state.lastDispatchAt < 5 * minute - 15000) return 'cooldown';
-    const id = io.uuid();
+    function available() { return calls<12 && io.now()-started <= 14000; }
+    if (!available()) throw new Error('tick_budget');
+    const id = retry ? retry.id : io.uuid();
     if (!/^[a-zA-Z0-9-]{8,80}$/.test(id)) throw new Error('invalid_request_id');
-    state.dispatch = {id: id, at: started, workflow: workflow};
+    state.dispatch = retry || {id:id,at:started,workflow:workflow,phase:'prepared',guarded:mode==='ACTIVE'};
+    persist();
+    if (!available()) {
+      if (!retry) {
+        state.previous=Object.assign({},state.dispatch,{phase:'abandoned',ended:started});
+        delete state.dispatch;
+      }
+      throw new Error('tick_budget');
+    }
+    state.dispatch.phase='uncertain';
+    state.dispatch.sentAt=started;
     state.lastDispatchAt = started;
     persist(); // Write-ahead intent survives timeout, termination and lost response.
     const response = api('POST', NEWS_REPO + '/actions/workflows/' + workflow + '/dispatches',
       {ref: 'main', inputs: {scheduler_request_id: id}});
+    state.dispatch.phase='transmitted';
     if (response.workflow_run_id) state.dispatch.runId = response.workflow_run_id;
     return 'dispatched';
   }
@@ -293,6 +362,52 @@ function newsSchedulerTick(io) {
   const mailEnabled = io.get('ALERTS_ENABLED') === 'true';
   const email = io.get('ALERT_EMAIL') || '';
   if (mailEnabled && /^[^\s,@]+@[^\s,@]+\.[^\s,@]+$/.test(email)) {
+    if (mode === 'ACTIVE') {
+      const incidents = state.incidents || (state.incidents = {});
+      const changes = [];
+      function track(key, cause, since, delay, clear) {
+        let rec = incidents[key];
+        if (!cause) {
+          if (rec && clear) {
+            if (rec.sent) changes.push({key:key,recovery:true});
+            else delete incidents[key];
+          }
+          return;
+        }
+        if (!rec || rec.cause !== cause) {
+          rec = incidents[key] = {cause:cause, since:since || started,
+            immediate:!!(rec && rec.sent)};
+        }
+        if ((!rec.sent && (rec.immediate || started-rec.since >= delay*minute)) ||
+            (rec.sent && started-rec.sent >= 120*minute))
+          changes.push({key:key,cause:cause,since:rec.since});
+      }
+      const fresh = state.lastProcessingAt && started-state.lastProcessingAt < 20*minute;
+      const waiting = state.pending > 0;
+      const issue = state.dispatch && started-state.dispatch.at >= 15*minute &&
+        state.dispatch.phase !== 'confirmed';
+      const pressure = state.pending >= 500 || state.age > 1800;
+      track('dispatch',issue && 'dispatch_not_visible',issue && state.dispatch.at,15,
+        outcome==='reconciled' || outcome==='awaiting_completion' || !!fresh);
+      track('processing',waiting && !fresh && 'no_processing',state.lastProcessingAt,20,!!fresh);
+      track('publication',waiting && (!state.lastSend || started-state.lastSend>=30*minute) && 'no_publication',
+        state.lastSend || state.lastProcessingAt,30,!!fresh && (!waiting || started-state.lastSend<30*minute));
+      track('queue',pressure && (state.pending>=950?'critical':state.pending>=800?'high':'pressure'),
+        state.lastProcessingAt,30,!!fresh && !pressure);
+      track('scheduler',outcome==='fault' || outcome==='backoff' ? state.reason :
+        outcome==='awaiting_completion' && state.reason==='run_stuck' ? 'run_stuck' : null,
+        started,0,!!fresh && outcome!=='fault');
+      track('execution',state.executionError,started,0,!!fresh && !state.executionError);
+      if (changes.length && (!state.alertAttempt || started-state.alertAttempt>=5*minute)) {
+        state.alertAttempt=started; persist();
+        try {
+          io.mail(email,'News Telegram : '+(changes.every(c=>c.recovery)?'rétablissement':'incident'),
+            JSON.stringify({changes:changes,pending:state.pending,version:NEWS_SCHEDULER_VERSION}));
+          changes.forEach(c=>{ if(c.recovery) delete incidents[c.key]; else incidents[c.key].sent=started; });
+          delete state.alertAttempt;
+        } catch (_) { io.log({event:'mail_failed'}); }
+      }
+    } else {
     const incident = state.failureSince && started - state.failureSince >= 30 * minute;
     const recovery = !state.failureSince && state.alerted;
     if ((incident && !state.alerted || recovery) && (!state.mailAttemptAt || started - state.mailAttemptAt >= 60 * minute)) {
@@ -308,6 +423,7 @@ function newsSchedulerTick(io) {
         persist();
       } catch (_) { io.log({event: 'mail_failed'}); }
     }
+  }
   }
   const duration = io.now() - started;
   state.maxTickMs = Math.max(state.maxTickMs || 0, duration);

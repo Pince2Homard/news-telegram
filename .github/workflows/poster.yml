@@ -28,6 +28,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: main
+      - name: Claim scheduler request v715
+        env:
+          REQUEST_ID: ${{ inputs.scheduler_request_id }}
+        run: python3 tools/scheduler_claim.py
       - name: Installer Python
         uses: actions/setup-python@v5
         with:

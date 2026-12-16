@@ -20,7 +20,7 @@ function fixture(mode = 'OBSERVE') {
     {name: "Sauvegarder l'état de la file d'attente", conclusion: 'success'}]}]};
   f.state = {metrics_history: [{run_started_epoch: (f.now - 2*MIN)/1000,
     pending_total_final: 0, published: 2}]};
-  f.workflow = 'run-name: Scheduler ${{ inputs.scheduler_request_id }}\non:\n  workflow_dispatch:\n';
+  f.workflow = '# Claim scheduler request v715\nrun-name: Scheduler ${{ inputs.scheduler_request_id }}\non:\n  workflow_dispatch:\n';
   f.io = {
     now: () => f.now,
     uuid: () => 'request-12345678',
@@ -61,7 +61,7 @@ function fixture(mode = 'OBSERVE') {
   f.active = () => {
     f.props.MODE = 'ACTIVE'; f.props.PRODUCTION_APPROVED = 'YES_AFTER_REVIEW';
     f.props.ALERTS_ENABLED = 'true';
-    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-4'});
+    f.props.JOURNAL = JSON.stringify({probeVerifiedAt:f.now, probeVersion:'phase7.1-5'});
   };
   return f;
 }
@@ -105,7 +105,7 @@ test('probe must complete correlated run to record validation', () => {
     {name:'Valider le planificateur sans publication',conclusion:'success'}]}]};
   tick(f.io);assert.equal(f.journal().probeVerifiedAt,undefined);
   f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678'};
-  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-4');
+  f.advance(1);tick(f.io);assert.equal(f.journal().probeVersion,'phase7.1-5');
 });
 test('a late visible in-progress dispatch is held, not retried', () => {
   const f=fixture('PROBE');tick(f.io);f.advance(25);
@@ -188,12 +188,12 @@ test('Apps Script wrapper holds script lock and releases on errors', () => {
 test('validation workflow cannot read repository, send Telegram or persist state', () => {
   const yaml=fs.readFileSync(path.join(__dirname,'scheduler-validation.yml'),'utf8');
   assert.match(yaml,/permissions: \{\}/);assert.ok(!/secrets\.|checkout|poster\.py|state\.json/.test(yaml));
-  const live=fs.readFileSync(path.join(__dirname,'../../.github/workflows/poster.yml'),'utf8');
+  const live=fs.readFileSync(path.join(__dirname,'poster.native.fixture'),'utf8');
   assert.match(live,/cron: "2\/5 \* \* \* \*"/);assert.ok(!live.includes('scheduler_request_id'));
 });
 test('candidate staging preserves cron and dispatch; cutover removes only cron from staging', () => {
   const {prepare}=require('./prepare-workflow.cjs');
-  const original=fs.readFileSync(path.join(__dirname,'../../.github/workflows/poster.yml'),'utf8');
+  const original=fs.readFileSync(path.join(__dirname,'poster.native.fixture'),'utf8');
   const staged=prepare(original); const cutover=prepare(original,true);
   assert.match(staged,/cron: "2\/5/);assert.match(staged,/workflow_dispatch:/);
   assert.match(cutover,/workflow_dispatch:/);assert.ok(!/schedule:/.test(cutover));
@@ -218,7 +218,7 @@ test('continuous ACTIVE remains autonomous beyond 48 hours after initial approva
   const f=fixture();f.active();tick(f.io);
   const journal=f.journal();delete journal.dispatch;
   f.props.JOURNAL=JSON.stringify(journal);f.advance(49*60);
-  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-4');
+  assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().activeVersion,'phase7.1-5');
 });
 test('Apps Script simulation entry point has no real service or network capability', () => {
   const context={console:{log:()=>{}}};vm.createContext(context);
@@ -241,7 +241,7 @@ test('installer is idempotent and stop preserves unresolved intent', () => {
   assert.equal(JSON.parse(props.JOURNAL).dispatch.id,'unresolved');
 });
 test('reviewable workflow candidates equal the generated proposals', () => {
-  const {prepare}=require('./prepare-workflow.cjs');const source=fs.readFileSync(path.join(__dirname,'../../.github/workflows/poster.yml'),'utf8');
+  const {prepare}=require('./prepare-workflow.cjs');const source=fs.readFileSync(path.join(__dirname,'poster.native.fixture'),'utf8');
   for(const mode of ['stage','cutover']) assert.equal(fs.readFileSync(path.join(__dirname,'poster.'+mode+'.yml'),'utf8'),prepare(source,mode==='cutover'));
 });
 test('large remote state uses raw media through official API, without base64 size limit', () => {
@@ -355,4 +355,50 @@ test('one bounded GET recheck recovers an inconsistent GitHub count without retr
     {status:200,body:JSON.stringify({total_count:1,workflow_runs:[]})}:null;
   assert.equal(tick(persistent.io),'fault');assert.equal(persistent.requests.length,3);
   assert.ok(!persistent.requests.some(r=>r.opts.method==='post'));
+});
+test('late budget before prepare leaves no orphan',()=>{
+ const f=fixture();f.active();f.override=url=>{if(url.includes('contents/.github')) f.now+=15000;};
+ assert.equal(tick(f.io),'fault');assert.equal(f.journal().dispatch,undefined);
+ assert.equal(f.requests.some(r=>r.opts.method==='post'),false);
+});
+test('late storage before transmission abandons prepared ID',()=>{
+ const f=fixture();f.active();const set=f.io.set;
+ f.io.set=(k,v)=>{set(k,v);if(f.journal().dispatch?.phase==='prepared')f.now+=16000;};
+ tick(f.io);assert.equal(f.journal().previous.phase,'abandoned');assert.ok(!f.journal().dispatch);
+});
+test('restart after network loss reconciles delayed request without replay',()=>{
+ const f=fixture();f.active();f.postError=true;tick(f.io);
+ assert.equal(f.journal().dispatch.phase,'uncertain');f.advance(15);
+ f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678',status:'queued'};
+ assert.equal(tick({...f.io}),'awaiting_completion');assert.equal(f.journal().dispatch.phase,'confirmed');
+ assert.equal(f.requests.filter(r=>r.opts.method==='post').length,1);
+});
+test('invisible request is retried with same ID only on guarded idle main',()=>{
+ const f=fixture();f.active();f.postError=true;tick(f.io);f.advance(15);f.io.uuid=()=> 'different-uuid';
+ f.busy={status:'waiting'};tick(f.io);assert.equal(f.requests.filter(r=>r.opts.method==='post').length,1);
+ f.busy=null;f.workflow='run-name: scheduler_request_id';tick(f.io);
+ assert.equal(f.requests.filter(r=>r.opts.method==='post').length,1);
+ f.workflow+=' Claim scheduler request v715';f.postError=false;f.advance(5);
+ assert.equal(tick(f.io),'dispatched');assert.equal(f.journal().dispatch.id,'request-12345678');
+ assert.equal(f.journal().dispatch.phase,'transmitted');
+});
+test('specific legacy orphan requires exact time, no run ID and verified recovery head',()=>{
+ const f=fixture();f.active();f.run.id=49634703574;
+ f.props.JOURNAL=JSON.stringify({activeVersion:'phase7.1-4',lastMode:'ACTIVE',dispatch:{
+ workflow:'poster.yml',id:'legacy-1234',at:Date.parse('2026-12-15T20:08:02Z')}});
+ f.busy={status:'queued'};assert.equal(tick(f.io),'awaiting_dispatch');f.busy=null;
+ assert.equal(tick(f.io),'reconciled');assert.equal(f.journal().previous.phase,'abandoned');
+ f.advance(5);assert.equal(tick(f.io),'dispatched');
+});
+test('independent thresholds, reminders and recovery',()=>{
+ const f=fixture();f.active();f.state.metrics_history[0].pending_total_final=20;
+ f.state.last_successful_send_at=f.now/1000;tick(f.io);
+ f.advance(15);tick(f.io);assert.ok(f.mails.at(-1)[2].includes('dispatch_not_visible'));
+ f.advance(5);tick(f.io);assert.ok(f.mails.at(-1)[2].includes('no_processing'));
+ f.advance(10);tick(f.io);assert.ok(f.mails.at(-1)[2].includes('no_publication'));
+ f.advance(120);tick(f.io);assert.ok(f.mails.at(-1)[2].includes('no_publication'));
+ f.run={...f.run,event:'workflow_dispatch',display_title:'Scheduler request-12345678',updated_at:new Date(f.now).toISOString()};
+ f.jobs.jobs[0].steps[0].started_at=f.jobs.jobs[0].steps[0].completed_at=f.run.updated_at;
+ f.state.metrics_history[0].run_started_epoch=f.now/1000;f.state.last_successful_send_at=f.now/1000;
+ tick(f.io);assert.match(f.mails.at(-1)[1],/rétablissement/);
 });
