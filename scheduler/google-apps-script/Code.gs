@@ -374,10 +374,13 @@ function newsSchedulerTick(io) {
           }
           return;
         }
+        // Keep the start of a continuous episode across transient causes.
+        if (rec && rec.transient && delay === 15 && key === 'scheduler') rec.cause = cause;
         if (!rec || rec.cause !== cause) {
           rec = incidents[key] = {cause:cause, since:since || started,
             immediate:!!(rec && rec.sent)};
         }
+        if (key === 'scheduler') rec.transient = delay === 15;
         if ((!rec.sent && (rec.immediate || started-rec.since >= delay*minute)) ||
             (rec.sent && started-rec.sent >= 120*minute))
           changes.push({key:key,cause:cause,since:rec.since});
@@ -394,9 +397,14 @@ function newsSchedulerTick(io) {
         state.lastSend || state.lastProcessingAt,30,!!fresh && (!waiting || started-state.lastSend<30*minute));
       track('queue',pressure && (state.pending>=950?'critical':state.pending>=800?'high':'pressure'),
         state.lastProcessingAt,30,!!fresh && !pressure);
+      // Never defer an ambiguous dispatch, a degraded queue or an execution failure.
+      const transientFault = outcome === 'fault' &&
+        ['network_uncertain','tick_budget'].includes(state.reason) &&
+        (!state.dispatch || state.dispatch.phase === 'confirmed') &&
+        !pressure && !state.executionError && (!waiting || fresh);
       track('scheduler',outcome==='fault' || outcome==='backoff' ? state.reason :
         outcome==='awaiting_completion' && state.reason==='run_stuck' ? 'run_stuck' : null,
-        started,0,!!fresh && outcome!=='fault');
+        started,transientFault ? 15 : 0,!!fresh && outcome!=='fault');
       track('execution',state.executionError,started,0,!!fresh && !state.executionError);
       if (changes.length && (!state.alertAttempt || started-state.alertAttempt>=5*minute)) {
         state.alertAttempt=started; persist();
