@@ -1,4 +1,7 @@
 """Publication FIFO et reprise bornée des résultats incertains."""
+import os
+import subprocess
+import sys
 import time
 import json
 import math
@@ -224,6 +227,35 @@ def send_message(
     )
 
 
+def _checkpoint_intent(state, seen, state_path, save, now):
+    """Persist a rollback-compatible no-replay marker before the real HTTP call."""
+    if (str(state_path) != "state.json" or os.getenv("DRY_RUN") != "0"
+            or os.getenv("ALLOW_TELEGRAM_SEND") != "1"
+            or os.getenv("GITHUB_REF") != "refs/heads/main"):
+        raise RuntimeError("Contexte de publication non autorisé")
+    head = state["file"][0]
+    prior = head.get("delivery_retry")
+    # 7.1-5 recognises count=3 as quarantine, including after a code rollback.
+    head["delivery_retry"] = {
+        "uncertain_count": 3, "last_attempt_at": now, "not_before": now,
+    }
+    try:
+        save(state, seen, state_path)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TELEGRAM_")}
+        subprocess.run(
+            [sys.executable, "tools/persistence_health.py", "sync"],
+            env=env, check=True, timeout=70,
+        )
+    except Exception:
+        # No Telegram request was started. Let the final workflow sync restore the queue.
+        if prior is None:
+            head.pop("delivery_retry", None)
+        else:
+            head["delivery_retry"] = prior
+        save(state, seen, state_path)
+        raise
+
+
 def process_queue(
     state, seen, token, chat_id, state_path="state.json", dry_run=True,
     sender=send_message, sleep=time.sleep, max_per_run=MAX_PAR_RUN,
@@ -273,9 +305,12 @@ def process_queue(
         "| file:", len(state["file"]),
     )
 
+    durable = sender is send_message and os.getenv("GITHUB_ACTIONS") == "true"
+    if durable:
+        print("NEWS 7.2 | protection des envois active")
     while state["file"] and telegram_send_operations < max_per_run:
         head = state["file"][0]
-        if head.get("delivery_retry", {}).get("uncertain_count", 0) >= 3:
+        if head.get("delivery_retry", {}).get("uncertain_count", 0) >= (1 if durable else 3):
             state["erreurs"].append({"item": head, "error": "retry_exhausted_possible_delivery",
                                      "failed_at": int(clock()), "possible_delivery": True})
             state["file"].pop(0)
@@ -331,6 +366,12 @@ def process_queue(
                 break
 
         item = state["file"][0]
+        previous_retry = item.get("delivery_retry")
+        if durable:
+            if time_limit - (monotonic() - started) < MAX_TELEGRAM_SEND_BUDGET_SECONDS + 70:
+                print("PUBLICATION REPORTÉE | budget de sauvegarde insuffisant")
+                break
+            _checkpoint_intent(state, seen, state_path, save, clock())
         call_started = monotonic()
         telegram_send_operations += 1
         try:
@@ -342,6 +383,11 @@ def process_queue(
             telegram_attempt_errors += 1
             if getattr(exc, "http_status", None) is not None:
                 telegram_http_errors += 1
+            if durable and getattr(exc, "http_status", None) in (400, 401, 403, 404):
+                if previous_retry is None:
+                    item.pop("delivery_retry", None)
+                else:
+                    item["delivery_retry"] = previous_retry
             # Erreur globale d'identifiants/droits : ne jamais mettre les articles
             # en quarantaine. On arrête et conserve la file pour correction.
             if metrics is not None:
@@ -375,7 +421,7 @@ def process_queue(
         else:
             telegram_attempts += 1
         if not outcome:
-            retry = item.get("delivery_retry", {})
+            retry = (previous_retry or {}) if durable else item.get("delivery_retry", {})
             if isinstance(outcome, TelegramSendResult) and outcome.disposition == "rejected":
                 item["delivery_retry"] = {
                     "uncertain_count": retry.get("uncertain_count", 0),
@@ -383,7 +429,7 @@ def process_queue(
                 }
             else:
                 state["last_attempt_at"] = clock()
-                count = retry.get("uncertain_count", 0) + 1
+                count = 3 if durable else retry.get("uncertain_count", 0) + 1
                 item["delivery_retry"] = {
                     "uncertain_count": count, "last_attempt_at": clock(),
                     "not_before": clock() + (900 if count == 1 else 1800),
@@ -398,7 +444,7 @@ def process_queue(
                     state["file"].pop(0)
                     print("ARTICLE MIS EN QUARANTAINE | retry_exhausted_possible_delivery")
             save(state, seen, state_path)
-            # No immediate retry: a later scheduled run may duplicate delivery.
+            # In production only a confirmed rejection can be tried again.
             telegram_errors += 1
             if not isinstance(outcome, TelegramSendResult) or not outcome.attempt_errors:
                 telegram_attempt_errors += 1
